@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Windows event triage: the IDs that actually matter — tanm-sys</title>
+<style>
+:root{--bg:#0a0e0f;--panel:#0f1517;--edge:#1c2a2e;--ink:#c8d6d2;--dim:#6d8580;--acc:#4fe0b0;--mono:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:16px/1.7 var(--mono)}
+.wrap{max-width:760px;margin:0 auto;padding:64px 24px 96px}
+a{color:var(--acc);text-decoration:none}
+.back{font-size:13px;color:var(--dim)}
+h1{font-size:clamp(24px,4vw,34px);color:#eaf4f0;margin:20px 0 6px;letter-spacing:-.5px}
+.meta{color:var(--dim);font-size:13px;margin-bottom:40px}
+h2{font-size:17px;color:var(--acc);margin:44px 0 14px;font-weight:600}
+p{margin:0 0 16px;font-size:15px}
+code{background:var(--panel);border:1px solid var(--edge);padding:1px 6px;border-radius:3px;font-size:13.5px;color:var(--acc)}
+pre{background:var(--panel);border:1px solid var(--edge);padding:16px 18px;border-radius:6px;overflow-x:auto;margin:0 0 20px;font-size:13.5px;line-height:1.6}
+pre code{background:none;border:0;padding:0;color:var(--ink)}
+table{width:100%;border-collapse:collapse;margin:0 0 24px;font-size:14px}
+th{text-align:left;color:var(--acc);font-weight:600;border-bottom:1px solid var(--edge);padding:8px 10px}
+td{padding:8px 10px;border-bottom:1px solid var(--edge);vertical-align:top}
+td:first-child{color:var(--acc);white-space:nowrap}
+.callout{border-left:3px solid var(--acc);background:var(--panel);padding:14px 18px;margin:0 0 20px;font-size:14px;color:var(--dim)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<a class="back" href="../index.html">← tanm-sys</a>
+<h1>Windows event triage: the IDs that actually matter</h1>
+<div class="meta">dec 2026 · ~7 min · windows dfir</div>
+
+<p>A healthy server generates tens of thousands of Security.evtx records a day. triage isn't reading them — it's knowing which dozen carry the story. here's the shortlist i filter on first, roughly in the order an intrusion produces them.</p>
+
+<h2>the access layer</h2>
+<table>
+<tr><th>id</th><th>what it is</th><th>why you care</th></tr>
+<tr><td>4624</td><td>successful logon</td><td>the <em>LogonType</em> field is the value: 3 = network, 10 = rdp, 7 = unlock. type 10 from an ip you don't recognize is the whole case.</td></tr>
+<tr><td>4625</td><td>failed logon</td><td>volume per source ip = brute force; volume spread across accounts = spray. check <em>SubStatus</em> 0xC000006A (bad password) vs 0xC0000064 (bad username).</td></tr>
+<tr><td>4648</td><td>explicit credentials</td><td>someone ran a process as another user without logging in first — lateral movement's signature. rare on normal systems.</td></tr>
+<tr><td>4768/4769</td><td>kerberos tgt/tgs</td><td>lives on the DC. a burst of 4769s for service tickets from one account can be a roasting attempt.</td></tr>
+</table>
+
+<h2>the execution layer</h2>
+<table>
+<tr><th>id</th><th>what it is</th><th>why you care</th></tr>
+<tr><td>4688</td><td>process created</td><td>needs audit policy + command-line logging to be worth anything, but then it's the best artifact on the box. sort by parent process — <code>winword.exe</code> spawning <code>powershell.exe</code> writes itself.</td></tr>
+<tr><td>1 (sysmon)</td><td>process create</td><td>sysmon's version, with hashes and full lineage. if the host has sysmon you start here, not at 4688.</td></tr>
+</table>
+
+<h2>the persistence layer</h2>
+<table>
+<tr><th>id</th><th>what it is</th><th>why you care</th></tr>
+<tr><td>4698</td><td>scheduled task created</td><td>the most common windows persistence mechanism that still works. the task xml is embedded in the event — read it.</td></tr>
+<tr><td>4697</td><td>service installed</td><td>new service on a box that doesn't get new software = suspect until proven otherwise.</td></tr>
+<tr><td>7045</td><td>service installed (system log)</td><td>same signal, System.evtx instead of Security. survives Security log clearing.</td></tr>
+<tr><td>12/13/14 (sysmon)</td><td>registry events</td><td>run-key writes, the cheap-seat persistence locations.</td></tr>
+</table>
+
+<h2>the identity layer</h2>
+<table>
+<tr><th>id</th><th>what it is</th><th>why you care</th></tr>
+<tr><td>4720</td><td>user created</td><td>backdoor account. correlate with 4732.</td></tr>
+<tr><td>4732</td><td>added to local group</td><td>created account landing in Administrators is the escalation.</td></tr>
+<tr><td>4740</td><td>account locked out</td><td>either a very targeted lockout or someone's spray finally tripped the threshold.</td></tr>
+</table>
+
+<h2>the anti-forensics layer</h2>
+<table>
+<tr><th>id</th><th>what it is</th><th>why you care</th></tr>
+<tr><td>1102</td><td>log cleared</td><td>single event, almost never legitimate, and it tells you exactly when the attacker got nervous. everything <em>before</em> this timestamp is now more interesting, not less — they cleared it for a reason.</td></tr>
+</table>
+
+<div class="callout"><strong>the pattern:</strong> you're not looking for one bad event. you're looking for the sequence — 4625s, then a 4624 type 10, then a 4688 with a weird command line, then a 4698, then maybe a 1102. the ids are the nouns; the order is the sentence.</div>
+
+<h2>tooling</h2>
+<p>for bulk hunting <strong>chainsaw</strong> or <strong>hayabusa</strong> with sigma rules covers far more than this list. for fast one-file triage i use my own <a href="https://github.com/tanm-sys/dfirkit">dfirkit evtx</a> — it gives you the event-id histogram first, so the shape of the log is visible before you read a single record:</p>
+<pre><code>dfirkit evtx Security.evtx --event-id 4625 --event-id 4688</code></pre>
+<p>then follow the sequence. it almost always tells on itself.</p>
+
+</div>
+</body>
+</html>

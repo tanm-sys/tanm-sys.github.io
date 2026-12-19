@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reading auth.log like an investigator — tanm-sys</title>
+<style>
+:root{--bg:#0a0e0f;--panel:#0f1517;--edge:#1c2a2e;--ink:#c8d6d2;--dim:#6d8580;--acc:#4fe0b0;--mono:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:16px/1.7 var(--mono)}
+.wrap{max-width:760px;margin:0 auto;padding:64px 24px 96px}
+a{color:var(--acc);text-decoration:none}
+.back{font-size:13px;color:var(--dim)}
+h1{font-size:clamp(24px,4vw,34px);color:#eaf4f0;margin:20px 0 6px;letter-spacing:-.5px}
+.meta{color:var(--dim);font-size:13px;margin-bottom:40px}
+h2{font-size:17px;color:var(--acc);margin:44px 0 14px;font-weight:600}
+h3{font-size:15px;color:#eaf4f0;margin:28px 0 10px}
+p{margin:0 0 16px;font-size:15px}
+code{background:var(--panel);border:1px solid var(--edge);padding:1px 6px;border-radius:3px;font-size:13.5px;color:var(--acc)}
+pre{background:var(--panel);border:1px solid var(--edge);padding:16px 18px;border-radius:6px;overflow-x:auto;margin:0 0 20px;font-size:13.5px;line-height:1.6}
+pre code{background:none;border:0;padding:0;color:var(--ink)}
+ul,ol{margin:0 0 16px 20px;font-size:15px}
+li{margin-bottom:6px}
+strong{color:#eaf4f0}
+.callout{border-left:3px solid var(--acc);background:var(--panel);padding:14px 18px;margin:0 0 20px;font-size:14px;color:var(--dim)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<a class="back" href="../index.html">← tanm-sys</a>
+<h1>Reading auth.log like an investigator</h1>
+<div class="meta">dec 2026 · ~6 min · linux dfir</div>
+
+<p>Every linux intrusion i've triaged leaves fingerprints in <code>auth.log</code> (or <code>secure</code> on rhel-family). the file is verbose and boring by design — which is exactly why attackers assume nobody reads it. these are the five patterns i check first, in order of information-per-second.</p>
+
+<h2>1. the bruteforce burst</h2>
+<p>the signature is density: many <code>Failed password</code> lines from one source ip inside a short window. a human types maybe two passwords a minute; hydra does hundreds.</p>
+<pre><code>grep "Failed password" auth.log | awk '{print $11, $1, $2, $3}'</code></pre>
+<p>if the failed lines carry <code>invalid user</code>, the attacker is guessing usernames too — which means they don't know the box's account layout. that's useful context: external opportunist, not an insider.</p>
+
+<h2>2. password spray (the quieter variant)</h2>
+<p>smart ssh guessing doesn't hammer one account — it tries <em>one or two passwords across many accounts</em> to stay under lockout thresholds. per-source failure counts look normal; the distinct-username count is the giveaway.</p>
+<pre><code>grep "invalid user" auth.log | awk '{print $NF}' | sort | uniq -c | sort -rn | head</code></pre>
+<p>one source ip, 15 distinct usernames, 15 attempts — that's spray, not brute force. mitre maps this to T1110.003; the detection is the username cardinality, not the volume.</p>
+
+<h2>3. the accepted login that follows the noise</h2>
+<p>this is the pivot question: did any of it work? correlate failures with <code>Accepted password/publickey</code> lines, and specifically look for an accept <em>from the same source ip that just failed repeatedly</em>. attackers who get in often stop guessing mid-burst — a burst that ends abruptly followed by one accept is the classic shape.</p>
+<pre><code>grep -E "Failed|Accepted" auth.log | awk '{print $1,$2,$3,$9,$11}' | less</code></pre>
+
+<h2>4. account creation</h2>
+<p>post-exploitation, the cleanest persistence is a legitimate account. <code>useradd</code>/<code>adduser</code> calls get logged with the invoking pid:</p>
+<pre><code>grep "new user" auth.log
+# Jan 10 04:00:00 srv useradd[300]: new user: name=svc_backup, UID=1001, ...</code></pre>
+<p>cross-reference the timestamp with your change window. no ticket, no user — then check <code>/etc/passwd</code> and <code>/etc/shadow</code> for accounts the log never mentions (created by hand-editing, which bypasses logging entirely).</p>
+
+<h2>5. sudo and the command trail</h2>
+<p>every sudo invocation logs <code>COMMAND=</code>. the interesting rows are the ones a normal admin never runs: reading <code>/etc/shadow</code>, installing packages at 3am, <code>bash -i</code>, anything piped from curl.</p>
+<pre><code>grep "COMMAND=" auth.log | awk -F'COMMAND=' '{print $2}' | sort | uniq -c | sort -rn</code></pre>
+
+<div class="callout"><strong>one caveat:</strong> auth.log rotates. if you're on a live box grab <code>auth.log.1</code> and the gzipped archives too — and check for a <em>gap</em> in the timeline. a log that goes silent mid-investigation and comes back is itself evidence.</div>
+
+<h2>doing it faster</h2>
+<p>i got tired of re-typing these on every engagement, so i folded the detection into a small cli: <a href="https://github.com/tanm-sys/dfirkit">dfirkit</a>. it does the sliding-window burst detection, the spray cardinality check, and the account-creation sweep in one pass:</p>
+<pre><code>dfirkit authlog /mnt/evidence/var/log/auth.log --threshold 8 --json</code></pre>
+<p>same patterns, same order. just without the carpal tunnel.</p>
+
+<h2>the short version</h2>
+<ol>
+  <li>count failures per source — burst?</li>
+  <li>count distinct usernames per source — spray?</li>
+  <li>find accepts near the failures — did it work?</li>
+  <li>grep "new user" — persistence?</li>
+  <li>list sudo commands — what did they touch?</li>
+</ol>
+<p>five greps, under a minute. the log was boring all along; the attacker's the one who made it interesting.</p>
+
+</div>
+</body>
+</html>
