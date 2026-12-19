@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory forensics with Volatility 3: a practical workflow — tanm-sys</title>
+<style>
+:root{--bg:#0a0e0f;--panel:#0f1517;--edge:#1c2a2e;--ink:#c8d6d2;--dim:#6d8580;--acc:#4fe0b0;--mono:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:16px/1.7 var(--mono)}
+.wrap{max-width:760px;margin:0 auto;padding:64px 24px 96px}
+a{color:var(--acc);text-decoration:none}
+.back{font-size:13px;color:var(--dim)}
+h1{font-size:clamp(24px,4vw,34px);color:#eaf4f0;margin:20px 0 6px;letter-spacing:-.5px}
+.meta{color:var(--dim);font-size:13px;margin-bottom:40px}
+h2{font-size:17px;color:var(--acc);margin:44px 0 14px;font-weight:600}
+p{margin:0 0 16px;font-size:15px}
+code{background:var(--panel);border:1px solid var(--edge);padding:1px 6px;border-radius:3px;font-size:13.5px;color:var(--acc)}
+pre{background:var(--panel);border:1px solid var(--edge);padding:16px 18px;border-radius:6px;overflow-x:auto;margin:0 0 20px;font-size:13.5px;line-height:1.6}
+pre code{background:none;border:0;padding:0;color:var(--ink)}
+ul,ol{margin:0 0 16px 20px;font-size:15px}
+li{margin-bottom:6px}
+strong{color:#eaf4f0}
+.callout{border-left:3px solid var(--acc);background:var(--panel);padding:14px 18px;margin:0 0 20px;font-size:14px;color:var(--dim)}
+table{width:100%;border-collapse:collapse;margin:0 0 24px;font-size:14px}
+th{text-align:left;color:var(--acc);font-weight:600;border-bottom:1px solid var(--edge);padding:8px 10px}
+td{padding:8px 10px;border-bottom:1px solid var(--edge);vertical-align:top}
+td:first-child{white-space:nowrap;color:var(--acc)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<a class="back" href="../index.html">← tanm-sys</a>
+<h1>Memory forensics with Volatility 3: a practical workflow</h1>
+<div class="meta">dec 2026 · ~8 min · memory forensics</div>
+
+<p>Memory captures are the most information-dense evidence you'll pull in an investigation, and the easiest to waste. people open a dump, run <code>pslist</code>, grep for something scary, find nothing, and conclude the machine was clean. usually they just queried the wrong layer. this is the order i actually work through a capture, and why.</p>
+
+<h2>0. before you touch the dump</h2>
+<p>volatility 3 needs symbols for the exact kernel build. for windows captures the ISF download usually just works. for linux, you need a symbols pack matching the exact kernel version - get the version first from the capture itself (<code>banners.Banners</code> sometimes has it) or the case notes, build/download the ISF, and only then start. half of "volatility is broken" reports are symbol mismatches.</p>
+<pre><code>python3 -m volatility3 -f capture.raw banners.Banners</code></pre>
+
+<h2>1. processes: the triangle, not the list</h2>
+<p>a single process listing tells you almost nothing, because malware that hides from one view rarely hides from all three. run these together:</p>
+<table>
+<tr><th>plugin</th><th>what it sees</th><th>what hiding looks like</th></tr>
+<tr><td>windows.pslist</td><td>the active process linked list</td><td>a process present in others but missing here was unlinked (DKOM)</td></tr>
+<tr><td>windows.psscan</td><td>pool-scanning for process objects, including exited ones</td><td>terminated-but-interesting processes show up here</td></tr>
+<tr><td>windows.pstree</td><td>parent-child structure</td><td>orphans and weird parents (office spawning powershell) stand out</td></tr>
+</table>
+<p>the mismatch between pslist and psscan is one of the highest-signal lines in the whole capture. do the diff before anything else.</p>
+
+<h2>2. network artifacts: even "closed" connections linger</h2>
+<p><code>windows.netscan</code> pool-scans for connection objects, which means it finds <em>recently closed</em> connections too. this matters because attackers who clean up well still can't retroactively close a connection that already ended - the object just sits in freed pool memory. a beaconed host usually shows the pattern here even when netstat-style live data would be empty.</p>
+
+<h2>3. the command lines never lie as much as the names</h2>
+<p><code>windows.cmdline</code> is more valuable than the process list itself. malware renames itself to <code>svchost.exe</code> constantly, but it rarely bothers making its command line look like a real svchost line. real svchost runs as <code>svchost.exe -k somegroup</code>. a svchost running from <code>%TEMP%</code> with a base64 argument writes its own report.</p>
+
+<h2>4. injection: malfind first, then verify</h2>
+<pre><code>python3 -m volatility3 -f capture.raw windows.malfind.Malfind</code></pre>
+<p>malfind flags memory regions that are private, executable, and not backed by a file on disk - the shape injected code has. false positives exist (some legit JIT and packers), so the workflow is: dump the flagged regions (<code>--dump</code>), then triage the dumps by looking at the first bytes. shellcode is usually obvious in the first 64 bytes. if it starts with 'MZ', it's a whole injected binary and you're done - that's your malware sample, no disk carving needed.</p>
+
+<h2>5. persistence evidence in memory</h2>
+<p>memory is underrated for persistence: if the mechanism was ever active, traces are in the capture. useful hits:</p>
+<ul>
+<li><code>windows.registry.hivelist</code> then <code>windows.registry.printkey</code> against Run keys - the registry hives are in memory</li>
+<li>scheduled task cache via the registry too</li>
+<li>services: <code>windows.svcscan</code> shows registered services including ones the SCM wants forgotten</li>
+</ul>
+
+<h2>6. extraction: get the binaries out</h2>
+<p>the best artifact a memory capture gives you is the malware sample itself. <code>windows.dumpfiles</code> and the malfind/procdump outputs let you hash and pivot without touching the disk image at all. hash everything, throw it at your intel of choice, and the capture often answers "what family" in minutes.</p>
+
+<div class="callout"><strong>the ordering logic:</strong> structure before content. process tree before command lines, connections before payload analysis, the diff between scan and list before either. the captures where "nothing was there" are almost always ones where someone read content without checking structure first.</div>
+
+<h2>speed notes</h2>
+<ul>
+<li>volatility is io-bound; copy the dump to fast local storage, not a network mount</li>
+<li>run the slow pool scanners once and save output - rerunning psscan because you forgot to note a pid is a 20-minute mistake on big captures</li>
+<li>everything above is scriptable; if you triage captures often, pipeline the plugin output to json and diff programmatically</li>
+</ul>
+
+<p>memory captures reward paranoia and punish skimming. take the extra hour - the answer is almost always in there.</p>
+
+</div>
+</body>
+</html>
