@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A listener that outlived removeEventListener — tanm-sys</title>
+<style>
+:root{--bg:#0a0e0f;--panel:#0f1517;--edge:#1c2a2e;--ink:#c8d6d2;--dim:#6d8580;--acc:#4fe0b0;--mono:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:16px/1.7 var(--mono)}
+.wrap{max-width:760px;margin:0 auto;padding:64px 24px 96px}
+a{color:var(--acc);text-decoration:none}
+.back{font-size:13px;color:var(--dim)}
+h1{font-size:clamp(24px,4vw,34px);color:#eaf4f0;margin:20px 0 6px;letter-spacing:-.5px}
+.meta{color:var(--dim);font-size:13px;margin-bottom:40px}
+h2{font-size:17px;color:var(--acc);margin:44px 0 14px;font-weight:600}
+p{margin:0 0 16px;font-size:15px}
+code{background:var(--panel);border:1px solid var(--edge);padding:1px 6px;border-radius:3px;font-size:13.5px;color:var(--acc)}
+pre{background:var(--panel);border:1px solid var(--edge);padding:16px 18px;border-radius:6px;overflow-x:auto;margin:0 0 20px;font-size:13.5px;line-height:1.6}
+pre code{background:none;border:0;padding:0;color:var(--ink)}
+ul,ol{margin:0 0 16px 20px;font-size:15px}
+li{margin-bottom:6px}
+.callout{border-left:3px solid var(--acc);background:var(--panel);padding:14px 18px;margin:0 0 20px;font-size:14px;color:var(--dim)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<a class="back" href="../index.html">← tanm-sys</a>
+<h1>A listener that outlived removeEventListener</h1>
+<div class="meta">dec 2026 · ~4 min · javascript internals</div>
+
+<p>I fixed a bug in Svelte's custom element runtime and it got merged upstream (<a href="https://github.com/sveltejs/svelte/pull/19957">sveltejs/svelte#19957</a>). The bug is small, the reason it survived is more interesting, and it is a good lesson in how browser APIs and framework bookkeeping drift apart.</p>
+
+<h2>the symptom</h2>
+<p>Custom elements let a Svelte component behave like a native tag. Svelte overrides <code>addEventListener</code> on the element so events dispatched inside the component can reach outside listeners. It keeps a queue of listeners registered before the element connects:</p>
+<pre><code>el.addEventListener('ping', handler);
+el.removeEventListener('ping', handler);
+document.body.append(el);</code></pre>
+<p>At runtime the handler still fired after connect. The element was never connected when <code>removeEventListener</code> ran, so the code path that unsubscribes from the Svelte component was skipped. The listener stayed in the pending queue, and <code>connectedCallback</code> subscribed it anyway.</p>
+
+<h2>two queues, one truth</h2>
+<p>There are two places a listener can live: the browser's own listener list (updated by <code>super.addEventListener</code> / <code>super.removeEventListener</code>) and Svelte's pending queue in <code>$$l</code>. The browser got both calls right. Svelte's queue only saw the add. Once the element connected, the queue was replayed, so the removed listener came back like nothing happened.</p>
+<p>The first fix was a filter on removal. That was incomplete, and the review bot caught it: <code>removeEventListener</code> matches the type, the callback and the capture flag. Filtering only by callback dropped a capture listener when the caller removed a bubbling one. Chromium still invoked it once, my patch invoked it zero times.</p>
+
+<h2>the fix that stuck</h2>
+<p>Queue entries now store the normalized capture flag alongside the listener. Removal matches both fields, and replay passes the listener through to the component subscription:</p>
+<pre><code>this.$$l[type].push({ listener, capture: get_capture(options) });
+
+// on removal
+const capture = get_capture(options);
+this.$$l[type] = this.$$l[type].filter(
+  (entry) =&gt; entry.listener !== listener || entry.capture !== capture
+);</code></pre>
+<p><code>get_capture</code> handles both forms of the options argument: a boolean or an object with a <code>capture</code> property. The regression test covers three cases: removal before connect, removal while connected followed by a disconnect and reconnect, and removing a bubbling listener without touching a capture listener with the same callback.</p>
+
+<h2>what i took from it</h2>
+<ul>
+  <li>When a wrapper keeps its own copy of browser state, removal has to update both copies. Browser state is forgiving; the wrapper is not.</li>
+  <li>Listener identity is not just the function. Capture phase is part of it, and tests should include the case where the same function is registered twice.</li>
+  <li>A test that fails before the patch and passes after is worth more than a long explanation in the PR. It is also the fastest way to catch a fix that only covers the case in the bug report.</li>
+</ul>
+
+<div class="callout">the full diff and review history are in <a href="https://github.com/sveltejs/svelte/pull/19957">sveltejs/svelte#19957</a>. merged december 2026.</div>
+
+</div>
+</body>
+</html>
